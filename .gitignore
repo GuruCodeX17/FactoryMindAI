@@ -2,10 +2,10 @@
 # Python-generated files
 __pycache__/
 *.py[cod]
+*.egg-info/
 build/
 dist/
 wheels/
-*.egg-info
 
 # Virtual environments
 .venv/
@@ -26,20 +26,8 @@ knowledge_base/processed/
 
 # Logs
 *.log
-# Python cache
-__pycache__/
-*.py[cod]
 
-# Jupyter
-.ipynb_checkpoints/
-
-# Local databases
-qdrant_storage/
-
-# Datasets
-data/raw/
-knowledge_base/raw/
-knowledge_base/processed/
-
-# Logs
-*.log
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/

@@ -19,11 +19,7 @@ app = FastAPI(
 )
 
 
-# Register RAG routes
-app.include_router(rag_router)
-
-
-# Input validation
+# Machine data input validation
 class MachineData(BaseModel):
     machine_type: Literal["L", "M", "H"]
     air_temperature: float = Field(gt=0)
@@ -31,11 +27,12 @@ class MachineData(BaseModel):
     rotational_speed: float = Field(gt=0)
     torque: float = Field(gt=0)
     tool_wear: float = Field(ge=0)
-# Register RAG routes
-app.include_router(rag_router)
 
-# Register Agent routes
+
+# Register API routers
+app.include_router(rag_router)
 app.include_router(agent_router)
+
 
 # Home endpoint
 @app.get("/")
@@ -49,7 +46,9 @@ def home():
 # Health endpoint
 @app.get("/health")
 def health():
-    return {"status": "healthy"}
+    return {
+        "status": "healthy"
+    }
 
 
 # Machine failure prediction endpoint

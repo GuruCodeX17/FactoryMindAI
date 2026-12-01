@@ -1,4 +1,10 @@
 
+TEST_CONFIG = {
+    "configurable": {
+        "thread_id": "factorymind-test"
+    }
+}
+
 from src.factorymindai.agent.graph import factorymind_graph
 
 
@@ -17,9 +23,16 @@ def test_graph_rag_workflow(monkeypatch):
         mock_rag_answer
     )
 
-    result = factorymind_graph.invoke({
-        "question": "What is preventive maintenance?"
-    })
+    result = factorymind_graph.invoke(
+        {
+            "question": "What is preventive maintenance?"
+        },
+        config={
+            "configurable": {
+                "thread_id": "test-rag-001"
+            }
+        }
+    )
 
     assert result["intent"] == "rag"
     assert result["final_answer"]
@@ -42,17 +55,24 @@ def test_graph_prediction_workflow(monkeypatch):
         mock_prediction
     )
 
-    result = factorymind_graph.invoke({
-        "question": "Predict machine failure using sensor data.",
-        "machine_data": {
-            "machine_type": "L",
-            "air_temperature": 300.0,
-            "process_temperature": 310.0,
-            "rotational_speed": 1500.0,
-            "torque": 40.0,
-            "tool_wear": 100.0
+    result = factorymind_graph.invoke(
+        {
+            "question": "Predict machine failure using sensor data.",
+            "machine_data": {
+                "machine_type": "L",
+                "air_temperature": 300.0,
+                "process_temperature": 310.0,
+                "rotational_speed": 1500.0,
+                "torque": 40.0,
+                "tool_wear": 100.0
+            }
+        },
+        config={
+            "configurable": {
+                "thread_id": "test-prediction-002"
+            }
         }
-    })
+    )
 
     assert result["intent"] == "prediction"
     assert "prediction" in result
@@ -60,12 +80,20 @@ def test_graph_prediction_workflow(monkeypatch):
 
 
 def test_graph_unknown_workflow():
-    result = factorymind_graph.invoke({
-        "question": "Hello, how are you?"
-    })
+    result = factorymind_graph.invoke(
+        {
+            "question": "Hello, how are you?"
+        },
+        config={
+            "configurable": {
+                "thread_id": "test-unknown-003"
+            }
+        }
+    )
 
     assert result["intent"] == "unknown"
     assert result["final_answer"]
+
 
 def test_graph_combined_workflow(monkeypatch):
     from src.factorymindai.agent import nodes
@@ -105,20 +133,27 @@ def test_graph_combined_workflow(monkeypatch):
         mock_rag_answer
     )
 
-    result = factorymind_graph.invoke({
-        "question": (
-            "Predict machine failure and recommend "
-            "preventive maintenance."
-        ),
-        "machine_data": {
-            "machine_type": "L",
-            "air_temperature": 300.0,
-            "process_temperature": 310.0,
-            "rotational_speed": 1500.0,
-            "torque": 40.0,
-            "tool_wear": 100.0
+    result = factorymind_graph.invoke(
+        {
+            "question": (
+                "Predict machine failure and recommend "
+                "preventive maintenance."
+            ),
+            "machine_data": {
+                "machine_type": "L",
+                "air_temperature": 300.0,
+                "process_temperature": 310.0,
+                "rotational_speed": 1500.0,
+                "torque": 40.0,
+                "tool_wear": 100.0
+            }
+        },
+        config={
+            "configurable": {
+                "thread_id": "test-combined-004"
+            }
         }
-    })
+    )
 
     # Verify combined intent
     assert result["intent"] == "combined"

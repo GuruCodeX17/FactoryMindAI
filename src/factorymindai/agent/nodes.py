@@ -1,7 +1,11 @@
 
+import math
 import re
+import logging
+
 from contextlib import AsyncExitStack
 
+from langgraph.types import interrupt
 from mcp import Client
 
 from src.factorymindai.agent.state import FactoryMindState
@@ -20,10 +24,20 @@ from src.factorymindai.rag.generator import (
 from src.factorymindai.services.prediction_service import (
     predict_machine_failure
 )
-import logging
 
 logger = logging.getLogger(__name__)
-
+# Allowed MCP tools for each server
+ALLOWED_MCP_TOOLS = {
+    "maintenance": {
+        "get_machine_status",
+        "get_maintenance_history"
+    },
+    "inventory": {
+        "search_spare_parts",
+        "check_stock_availability",
+        "get_part_requirements"
+    }
+}
 # ============================================================
 # 1. RAG NODE
 # ============================================================
@@ -116,39 +130,150 @@ def rag_node(state: FactoryMindState) -> dict:
 
 def prediction_node(state: FactoryMindState) -> dict:
     """
-    Predict machine failure using the trained ML model.
+    Predict machine failure and safely handle invalid results.
     """
 
-    machine_data = state.get("machine_data")
+    try:
+        machine_data = state.get("machine_data")
 
-    if not machine_data:
-        return {
-            "error": "Machine sensor data is required."
+        if not machine_data:
+            return {
+                "error": "Machine sensor data is required."
+            }
+
+        result = predict_machine_failure(machine_data)
+
+        if not isinstance(result, dict):
+            raise ValueError("Invalid prediction result.")
+
+        required_fields = {
+            "machine_failure_prediction",
+            "failure_probability",
+            "threshold",
+            "status",
         }
 
-    try:
-        result = predict_machine_failure(machine_data)
+        if not required_fields.issubset(result):
+            raise ValueError("Prediction result is incomplete.")
+
+        prediction = result["machine_failure_prediction"]
+        probability = result["failure_probability"]
+        threshold = result["threshold"]
+        status = result["status"]
+
+        if (
+            isinstance(prediction, bool)
+            or not isinstance(prediction, int)
+            or prediction not in (0, 1)
+        ):
+            raise ValueError("Invalid prediction class.")
+
+        for value in (probability, threshold):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or not 0 <= value <= 1
+            ):
+                raise ValueError("Invalid prediction probability.")
+
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError("Invalid prediction status.")
 
         return {
             "prediction": result,
             "final_answer": (
-                f"{result['status']}. "
-                f"Failure probability: "
-                f"{result['failure_probability']:.2%}. "
+                f"{status}. "
+                f"Failure probability: {probability:.2%}. "
                 "This is a model estimate, not a guarantee "
                 "that the machine is safe."
             )
         }
 
-    except Exception as error:
+    except Exception:
+        logger.exception("Prediction node failed.")
+
         return {
-            "error": f"ML prediction failed: {error}"
+            "error": (
+                "ML prediction is temporarily unavailable. "
+                "Please try again."
+            )
         }
-
-
 # ============================================================
 # 3. SUPERVISOR NODE
 # ============================================================
+
+def supervisor_fallback(
+    question: str,
+    machine_data: dict | None
+) -> SupervisorDecision:
+    """
+    Safely select a non-MCP route when supervisor LLM fails.
+    """
+
+    question_lower = question.lower()
+
+    prediction_keywords = [
+        "predict",
+        "prediction",
+        "failure probability",
+        "failure risk",
+        "machine failure",
+    ]
+
+    recommendation_keywords = [
+        "recommend",
+        "recommendation",
+        "preventive maintenance",
+        "maintenance action",
+        "what should i do",
+        "what maintenance action",
+        "troubleshoot",
+        "how can i",
+    ]
+
+    needs_prediction = any(
+        keyword in question_lower
+        for keyword in prediction_keywords
+    )
+
+    needs_recommendation = any(
+        keyword in question_lower
+        for keyword in recommendation_keywords
+    )
+
+    if needs_prediction and needs_recommendation and machine_data:
+        intent = "combined"
+
+    elif needs_prediction:
+        intent = "prediction"
+
+    elif needs_recommendation:
+        intent = "rag"
+
+    elif any(
+        keyword in question_lower
+        for keyword in [
+            "manual",
+            "documentation",
+            "safety",
+            "maintenance procedure",
+            "explain",
+            "how does",
+            "what is",
+        ]
+    ):
+        intent = "rag"
+
+    else:
+        intent = "unknown"
+
+    return SupervisorDecision(
+        intent=intent,
+        mcp_server="none",
+        mcp_tool="none",
+        arguments={},
+    )
 
 def supervisor_node(state: FactoryMindState) -> dict:
     """
@@ -156,15 +281,16 @@ def supervisor_node(state: FactoryMindState) -> dict:
     the appropriate agent or MCP tool.
     """
 
-    question = state.get("question", "").strip()
+    raw_question = state.get("question", "")
     machine_data = state.get("machine_data")
 
-    if not question:
+    if not isinstance(raw_question, str) or not raw_question.strip():
         return {
             "intent": "unknown",
             "error": "Question cannot be empty."
         }
 
+    question = raw_question.strip()
     # --------------------------------------------------------
     # Extract machine and part IDs using Python
     # --------------------------------------------------------
@@ -209,9 +335,8 @@ def supervisor_node(state: FactoryMindState) -> dict:
         Classify the user's request.
 
         Available intents:
-        rag, prediction, combined, maintenance,
-        inventory, unknown.
-
+    rag, prediction, combined, maintenance,
+    inventory, work_order, unknown.
         Available MCP tools:
 
         Maintenance server:
@@ -241,23 +366,39 @@ def supervisor_node(state: FactoryMindState) -> dict:
         10. General troubleshooting questions should use RAG.
         11. If the user requests prediction and maintenance
             recommendations together, select combined.
+        12. If the user explicitly requests creating,
+        raising or scheduling a maintenance work order,
+        select intent="work_order".
 
+        13. Never execute or directly create a work order.
+        Work-order execution requires human approval.
         User question: {question}
         """
 
         decision = llm.invoke(prompt)
 
-    except Exception as exc:
-        return {
-            "intent": "unknown",
-            "error": f"Supervisor LLM error: {str(exc)}"
-        }
+        # Validate the structured LLM response.
+        if isinstance(decision, dict):
+            decision = SupervisorDecision.model_validate(decision)
 
+        elif not isinstance(decision, SupervisorDecision):
+            raise ValueError("Invalid supervisor response.")
+
+    except Exception:
+        logger.exception(
+            "Supervisor LLM failed. Using deterministic fallback."
+        )
+
+        decision = supervisor_fallback(
+            question,
+            machine_data
+        )
+
+    # Extract only validated decision fields.
     intent = decision.intent
     mcp_server = decision.mcp_server
     mcp_tool = decision.mcp_tool
-    arguments = decision.arguments or {}
-
+    arguments = decision.arguments
     question_lower = question.lower()
 
     # --------------------------------------------------------
@@ -535,15 +676,33 @@ def supervisor_node(state: FactoryMindState) -> dict:
     # Reject unexpected MCP tools
     # --------------------------------------------------------
 
+    # Handle explicit maintenance work-order requests.
+    if intent == "work_order":
+        if not machine_id:
+            return {
+                "intent": "unknown",
+                "error": (
+                    "Please provide a valid machine ID "
+                    "to create a work order."
+                )
+            }
+
+        return {
+            "intent": "work_order",
+            "mcp_server": "maintenance",
+            "mcp_tool": "create_maintenance_work_order",
+            "mcp_arguments": {
+                "machine_id": machine_id,
+                "issue": question
+            }
+        }
+
+    # Existing read-only MCP tools are handled separately.
     if mcp_tool != "none":
         return {
             "intent": "unknown",
             "error": "The selected MCP tool is not allowed."
         }
-
-    # --------------------------------------------------------
-    # ML Prediction and RAG routing
-    # --------------------------------------------------------
 
     if intent == "combined" and not machine_data:
         intent = "rag"
@@ -551,10 +710,7 @@ def supervisor_node(state: FactoryMindState) -> dict:
     if intent not in {"rag", "prediction", "combined"}:
         intent = "unknown"
 
-    return {
-        "intent": intent
-    }
-
+    return {"intent": intent}
 
 # ============================================================
 # 4. MCP RESPONSE FORMATTER
@@ -596,10 +752,7 @@ def format_mcp_response(
     if tool_name == "get_maintenance_history":
 
         machine_id = result.get("machine_id", "Unknown")
-        records = result.get(
-            "history",
-            result.get("records", [])
-        )
+        records = result.get("maintenance_records", [])
 
         return (
             f"Maintenance history retrieved for machine {machine_id}.\n"
@@ -693,6 +846,60 @@ def format_mcp_response(
 # 5. MCP NODE
 # ============================================================
 
+def validate_mcp_arguments(tool_name: str, arguments: dict) -> bool:
+    """Validate arguments before executing an MCP tool."""
+
+    if not isinstance(arguments, dict):
+        return False
+
+    if tool_name in {
+        "get_machine_status",
+        "get_maintenance_history"
+    }:
+        return (
+            set(arguments.keys()) == {"machine_id"}
+            and isinstance(arguments["machine_id"], str)
+            and arguments["machine_id"] in {"M-001", "M-002"}
+        )
+
+    if tool_name == "search_spare_parts":
+        return (
+            set(arguments.keys()) == {"search_query"}
+            and isinstance(arguments["search_query"], str)
+            and bool(arguments["search_query"].strip())
+            and len(arguments["search_query"]) <= 100
+        )
+
+    if tool_name == "check_stock_availability":
+        part_id = arguments.get("part_id")
+        quantity = arguments.get("requested_quantity", 1)
+
+        return (
+            set(arguments.keys()) in [
+                {"part_id"},
+                {"part_id", "requested_quantity"}
+            ]
+            and isinstance(part_id, str)
+            and part_id in {"P-001", "P-002", "P-003", "P-004"}
+            and isinstance(quantity, int)
+            and not isinstance(quantity, bool)
+            and 1 <= quantity <= 10000
+        )
+
+    if tool_name == "get_part_requirements":
+        return (
+            set(arguments.keys()) == {"maintenance_task"}
+            and isinstance(arguments["maintenance_task"], str)
+            and arguments["maintenance_task"] in {
+                "bearing_replacement",
+                "cooling_system_repair",
+                "hydraulic_system_repair",
+                "temperature_sensor_replacement"
+            }
+        )
+
+    return False
+
 async def mcp_node(state: FactoryMindState) -> dict:
     """
     Execute an MCP tool and generate a readable response.
@@ -702,14 +909,28 @@ async def mcp_node(state: FactoryMindState) -> dict:
     tool_name = state.get("mcp_tool")
     arguments = state.get("mcp_arguments", {})
 
-    if server_name not in ["maintenance", "inventory"]:
+    # Validate MCP server
+    if (
+        not isinstance(server_name, str)
+        or server_name not in ALLOWED_MCP_TOOLS
+    ):
         return {
             "error": "Invalid MCP server selected."
         }
 
-    if not tool_name:
+    # Validate MCP tool
+    if (
+        not isinstance(tool_name, str)
+        or tool_name not in ALLOWED_MCP_TOOLS[server_name]
+    ):
         return {
-            "error": "No MCP tool selected."
+            "error": "Invalid MCP tool selected for this server."
+        }
+
+    # Validate MCP arguments
+    if not validate_mcp_arguments(tool_name, arguments):
+        return {
+            "error": "Invalid arguments provided for the selected MCP tool."
         }
 
     try:
@@ -735,7 +956,11 @@ async def mcp_node(state: FactoryMindState) -> dict:
                 tool_name=tool_name,
                 arguments=arguments
             )
-
+        # Handle errors returned by the MCP tool
+        if isinstance(result, dict) and result.get("error"):
+            return {
+                "error": str(result["error"])
+            }
         # Convert MCP results into readable responses
         formatted_answer = format_mcp_response(
             tool_name=tool_name,
@@ -747,7 +972,170 @@ async def mcp_node(state: FactoryMindState) -> dict:
             "final_answer": formatted_answer
         }
 
-    except Exception as error:
+    except Exception:
+        logger.exception(
+            "MCP execution failed: server=%s tool=%s",
+            server_name,
+            tool_name
+        )
+
+    return {
+        "error": "MCP service is temporarily unavailable. Please try again."
+    }
+def prepare_work_order_node(state: FactoryMindState) -> dict:
+    """Prepare and validate a maintenance work order."""
+
+    arguments = state.get("mcp_arguments", {})
+
+    if not isinstance(arguments, dict):
         return {
-            "error": f"MCP execution failed: {error}"
+            "approval_status": "rejected",
+            "error": "Invalid work-order arguments."
+        }
+
+    machine_id = arguments.get("machine_id")
+    issue = arguments.get("issue")
+
+    if (
+        machine_id not in {"M-001", "M-002"}
+        or not isinstance(issue, str)
+        or not issue.strip()
+        or len(issue) > 500
+    ):
+        return {
+            "approval_status": "rejected",
+            "error": "Invalid machine ID or maintenance issue."
+        }
+
+    return {
+        "work_order": {
+            "machine_id": machine_id,
+            "issue": issue.strip()
+        },
+        "approval_status": "pending",
+        "approval_reason": "",
+        "work_order_result": {},
+        "error": ""
+    }
+
+
+def human_approval_node(state: FactoryMindState) -> dict:
+    """Pause the graph and request human approval."""
+
+    work_order = state.get("work_order", {})
+
+    if (
+        state.get("approval_status") != "pending"
+        or not isinstance(work_order, dict)
+        or not work_order
+    ):
+        return {
+            "approval_status": "rejected",
+            "approval_reason": "Invalid or missing work-order request."
+        }
+
+    decision = interrupt({
+        "type": "maintenance_work_order_approval",
+        "message": "Please review this maintenance work order.",
+        "work_order": work_order
+    })
+
+    if (
+        not isinstance(decision, dict)
+        or type(decision.get("approved")) is not bool
+    ):
+        return {
+            "approval_status": "rejected",
+            "approval_reason": "Invalid approval response."
+        }
+
+    approved = decision["approved"]
+    reason = decision.get("reason", "")
+
+    if not isinstance(reason, str):
+        reason = ""
+
+    return {
+        "approval_status": "approved" if approved else "rejected",
+        "approval_reason": reason[:300]
+    }
+async def execute_work_order_node(state: FactoryMindState) -> dict:
+    """
+    Execute work-order creation only after verified human approval.
+    """
+
+    # Security gate: approval must be explicitly recorded.
+    if state.get("approval_status") != "approved":
+        return {
+            "error": "Work-order execution blocked: human approval is required."
+        }
+
+    work_order = state.get("work_order", {})
+
+    if not isinstance(work_order, dict):
+        return {
+            "error": "Invalid work-order data."
+        }
+
+    machine_id = work_order.get("machine_id")
+    issue = work_order.get("issue")
+
+    # Revalidate data immediately before execution.
+    if (
+        set(work_order.keys()) != {"machine_id", "issue"}
+        or machine_id not in {"M-001", "M-002"}
+        or not isinstance(issue, str)
+        or not issue.strip()
+        or len(issue) > 500
+    ):
+        return {
+            "error": "Work-order validation failed. Execution blocked."
+        }
+
+    try:
+        server_params = create_server_parameters(
+            "maintenance_server.py"
+        )
+
+        async with AsyncExitStack() as stack:
+            client = await stack.enter_async_context(
+                Client(server_params)
+            )
+
+            result = await call_mcp_tool(
+                clients={"maintenance": client},
+                server_name="maintenance",
+                tool_name="create_maintenance_work_order",
+                arguments={
+                    "machine_id": machine_id,
+                    "issue": issue.strip(),
+                    "approved": True
+                }
+            )
+
+        if isinstance(result, dict) and result.get("error"):
+            return {
+                "work_order_result": result,
+                "error": str(result["error"])
+            }
+
+        return {
+            "work_order_result": result,
+            "final_answer": (
+                "Maintenance work order successfully created "
+                "after human approval.\n"
+                f"Machine: {machine_id}\n"
+                f"Issue: {issue.strip()}\n"
+                f"Result: {result}"
+            )
+        }
+
+    except Exception:
+        logger.exception("Approved work-order execution failed.")
+
+        return {
+            "error": (
+                "Work-order execution failed. "
+                "Please check the maintenance service."
+            )
         }

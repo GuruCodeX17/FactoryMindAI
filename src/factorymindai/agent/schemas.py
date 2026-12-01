@@ -13,6 +13,7 @@ class SupervisorDecision(BaseModel):
         "combined",
         "maintenance",
         "inventory",
+        "work_order",
         "unknown"
     ]
 
@@ -23,13 +24,14 @@ class SupervisorDecision(BaseModel):
     ] = "none"
 
     mcp_tool: Literal[
-    "get_machine_status",
-    "get_maintenance_history",
-    "check_stock_availability",
-    "get_part_requirements",
-    "search_spare_parts",
-    "none"
-] = "none"
+        "get_machine_status",
+        "get_maintenance_history",
+        "check_stock_availability",
+        "get_part_requirements",
+        "search_spare_parts",
+        "create_maintenance_work_order",
+        "none"
+    ] = "none"
 
     arguments: dict[str, Any] = Field(default_factory=dict)
 

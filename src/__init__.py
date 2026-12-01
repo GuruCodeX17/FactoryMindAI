@@ -1,0 +1,1 @@
+from src.factorymindai.agent.nodes import prediction_node
